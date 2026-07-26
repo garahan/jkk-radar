@@ -1,28 +1,35 @@
+import hashlib
+import html
+import json
+import math
 import os
+import re
 import sys
 import time
-import json
-import re
-import math
-import hashlib
 
 # Ensure output is not buffered (important for CI logs)
 sys.stdout.reconfigure(line_buffering=True)
 import requests as http_requests
+from geopy.exc import GeocoderTimedOut
+from geopy.geocoders import Nominatim
+from notifications import (
+    load_daily_alert_state,
+    record_sent_alerts,
+    save_daily_alert_state,
+    select_daily_alerts,
+)
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 from selenium_stealth import stealth
-from geopy.geocoders import Nominatim
-from geopy.exc import GeocoderTimedOut
 
 # --- CONFIGURATION ---
 JKK_URL = "https://jhomes.to-kousya.or.jp/search/jkknet/service/akiyaJyoukenStartInit"
 SEEN_FILE = "seen_apartments.json"
 GEOCACHE_FILE = "geocache.json"
+DAILY_ALERT_STATE_FILE = "daily_alert_state.json"
 
 # Reference point: Shinjuku, Tokyo
 SHINJUKU_LAT = 35.69376
@@ -163,7 +170,7 @@ def fetch_transit_directions(lat, lon):
 
     # Calculate arrival timestamp for next weekday 9:45 AM JST
     import datetime
-    from datetime import timezone, timedelta
+    from datetime import timedelta, timezone
     jst = timezone(timedelta(hours=9))
     now = datetime.datetime.now(jst)
     # Next weekday at 9:45
@@ -271,138 +278,52 @@ def send_telegram_alert(apartments):
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         print("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set. Skipping.")
-        return
+        return []
 
+    sent = []
     for apt in apartments:
         map_url = apt.get('maps_url', '')
         train_min = apt.get('train_min', None)
         score = apt.get('match_score', 0)
         stars = '\u2b50' * int(score) + ('\u00bd' if score % 1 == 0.5 else '')
         source = apt.get('source', 'JKK')
-        detail_url = apt.get('detail_url', '')
+        safe_source = html.escape(str(source))
+        safe_name = html.escape(str(apt["name"]))
+        safe_area = html.escape(str(apt["area"]))
+        safe_layout = html.escape(str(apt["layout"]))
+        safe_floor_area = html.escape(str(apt["floor_area"]))
+        safe_price_display = html.escape(str(apt["price_display"]))
+        safe_map_url = html.escape(str(map_url), quote=True)
         text = (
-            f"\U0001f3e0 *JKK Radar Alert! [{source}]*\n"
+            f"\U0001f3e0 <b>JKK Radar Alert! [{safe_source}]</b>\n"
             f"{stars} ({score:.1f}/5 match)\n\n"
-            f"\U0001f4cd *{apt['name']}*\n"
-            f"\U0001f4b0 \u00a5{apt['price_display']}/month\n"
-            f"\U0001f3e2 {apt['area']} | {apt['layout']}\n"
+            f"\U0001f4cd <b>{safe_name}</b>\n"
+            f"\U0001f4b0 \u00a5{safe_price_display}/month\n"
+            f"\U0001f3e2 {safe_area} | {safe_layout}\n"
             f"\U0001f4cf {apt['distance_km']:.1f} km from Shinjuku\n"
         )
         if train_min:
             text += f"\U0001f687 ~{train_min} min by train from Shinjuku\n"
-        text += f"\U0001f4d0 {apt['floor_area']} m\u00b2\n"
+        text += f"\U0001f4d0 {safe_floor_area} m\u00b2\n"
         if map_url:
-            text += f"\U0001f517 [Google Maps]({map_url})"
+            text += f'\U0001f517 <a href="{safe_map_url}">Google Maps</a>'
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         payload = {
             "chat_id": chat_id,
             "text": text,
-            "parse_mode": "Markdown",
-            "disable_web_page_preview": False,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
         }
         try:
             resp = http_requests.post(url, json=payload, timeout=10)
             if resp.status_code == 200:
                 print(f"Telegram alert sent: {apt['name']}")
+                sent.append(apt["uid"])
             else:
                 print(f"Telegram error {resp.status_code}: {resp.text}")
         except Exception as e:
             print(f"Telegram send failed: {e}")
-
-
-def send_telegram_summary(total, new_count):
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        return
-    if new_count == 0:
-        return
-
-    text = (
-        f"\U0001f50d *JKK Radar Scan Complete*\n"
-        f"Scanned {total} listings \u2022 {new_count} new affordable apartments"
-    )
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
-    try:
-        http_requests.post(url, json=payload, timeout=10)
-    except Exception:
-        pass
-
-
-def send_telegram_removed(removed_apartments):
-    """Send alert for apartments that disappeared from listings."""
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        return
-    if not removed_apartments:
-        return
-
-    for apt in removed_apartments[:5]:
-        text = (
-            f"\u274c *Listing Removed*\n\n"
-            f"\U0001f4cd *{apt['name']}*\n"
-            f"\U0001f4b0 \u00a5{apt.get('price_display', apt.get('price', '?'))}/month\n"
-            f"\U0001f3e2 {apt.get('area', '')} | {apt.get('layout', '')}\n"
-        )
-        if apt.get('distance_km'):
-            text += f"\U0001f4cf {apt['distance_km']}km from Shinjuku\n"
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
-        try:
-            http_requests.post(url, json=payload, timeout=10)
-            print(f"Removed listing alert sent: {apt['name']}")
-        except Exception:
-            pass
-
-
-def send_daily_digest(active_listings, new_count, removed_count):
-    """Send a daily summary digest to Telegram."""
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        return
-
-    import datetime
-    from datetime import timezone, timedelta
-    jst = timezone(timedelta(hours=9))
-    now_str = datetime.datetime.now(jst).strftime("%Y-%m-%d %H:%M JST")
-
-    affordable = [a for a in active_listings if a.get("price", 0) <= MAX_RENT]
-    avg_price = sum(a["price"] for a in affordable) / len(affordable) if affordable else 0
-    avg_dist = sum(a.get("distance_km", 0) for a in affordable if a.get("distance_km")) / max(1, len([a for a in affordable if a.get("distance_km")]))
-
-    jkk_total = len([a for a in active_listings if a.get("source", "JKK") == "JKK"])
-    ur_total = len([a for a in active_listings if a.get("source") == "UR"])
-    jkk_affordable = len([a for a in affordable if a.get("source", "JKK") == "JKK"])
-    ur_affordable = len([a for a in affordable if a.get("source") == "UR"])
-
-    text = (
-        f"\U0001f4ca *Daily Digest*\n"
-        f"_{now_str}_\n\n"
-        f"*Active listings:* {len(active_listings)}\n"
-        f"  JKK: {jkk_total} | UR: {ur_total}\n"
-        f"*Affordable (\u2264\u00a5{MAX_RENT:,}):* {len(affordable)}\n"
-        f"  JKK: {jkk_affordable} | UR: {ur_affordable}\n"
-        f"*Avg rent:* \u00a5{int(avg_price):,}/mo\n"
-        f"*Avg distance:* {avg_dist:.1f}km\n\n"
-        f"*Since last digest:*\n"
-    )
-    if new_count:
-        text += f"  \u2705 {new_count} new listing(s)\n"
-    if removed_count:
-        text += f"  \u274c {removed_count} removed\n"
-    if not new_count and not removed_count:
-        text += "  No changes detected.\n"
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
-    try:
-        http_requests.post(url, json=payload, timeout=10)
-        print("Daily digest sent.")
-    except Exception:
-        pass
+    return sent
 
 
 # --- TELEGRAM BOT COMMANDS ---
@@ -906,6 +827,7 @@ def main():
     driver = setup_driver()
     geocache = load_json_file(GEOCACHE_FILE)
     seen_apartments = load_json_file(SEEN_FILE)
+    daily_alert_state = load_daily_alert_state(DAILY_ALERT_STATE_FILE)
 
     try:
         # Scrape JKK
@@ -973,7 +895,7 @@ def main():
                     apt["transit_source"] = "google_maps"
                 else:
                     # Fallback: estimate train time
-                    apt["train_min"] = int(round(apt["distance_km"] / 25 * 60 + 8))
+                    apt["train_min"] = round(apt["distance_km"] / 25 * 60 + 8)
                     apt["transit_steps"] = []
                     apt["transit_source"] = "estimated"
             else:
@@ -1048,33 +970,25 @@ def main():
         # Detect removed listings (previously seen, no longer in current results)
         current_uids = {a["uid"] for a in apartments}
         removed_uids = [uid for uid in seen_apartments if uid not in current_uids]
-        removed_apartments = []
         if removed_uids:
-            # We don't store full apartment details for seen UIDs, so just count them
             print(f"Removed listings detected: {len(removed_uids)}")
-            # Clean up seen list
-            seen_apartments = [uid for uid in seen_apartments if uid in current_uids]
+            print("Removed listings are kept in history and never sent to Telegram.")
 
         if new_apartments:
-            # Deduplicate by building name — keep the cheapest unit per building
-            seen_buildings = set()
-            unique_buildings = []
-            for a in new_apartments:
-                if a["name"] not in seen_buildings:
-                    seen_buildings.add(a["name"])
-                    unique_buildings.append(a)
-
-            # Sort by best match score (highest first)
-            unique_buildings.sort(key=lambda a: (-a["match_score"], a["distance_km"], a["price"]))
-
-            # Only alert top 5
-            top5 = unique_buildings[:5]
-            send_telegram_alert(top5)
-            send_telegram_summary(len(apartments), len(new_apartments))
-
-            # Alert on removed listings
-            if removed_uids:
-                send_telegram_removed([{"name": uid, "price_display": "?", "area": "", "layout": ""} for uid in removed_uids[:5]])
+            selected_alerts = select_daily_alerts(
+                new_apartments,
+                daily_alert_state["sent_count"],
+            )
+            sent_uids = send_telegram_alert(selected_alerts)
+            daily_alert_state = record_sent_alerts(
+                daily_alert_state,
+                len(sent_uids),
+            )
+            remaining_today = max(0, 3 - daily_alert_state["sent_count"])
+            print(
+                f"Daily Telegram quota: {daily_alert_state['sent_count']}/3 sent, "
+                f"{remaining_today} remaining."
+            )
 
             # Save notification history
             import datetime
@@ -1095,7 +1009,8 @@ def main():
                         "train_min": a.get("train_min"),
                         "maps_url": a.get("maps_url", ""),
                     }
-                    for a in top5
+                    for a in selected_alerts
+                    if a["uid"] in sent_uids
                 ],
             })
             # Keep last 50 notifications
@@ -1104,38 +1019,16 @@ def main():
             print("Saved notifications.json")
 
             seen_apartments.extend(a["uid"] for a in new_apartments)
-            seen_apartments = list(set(seen_apartments))
+            seen_apartments = sorted(set(seen_apartments))
             save_json_file(SEEN_FILE, seen_apartments)
-            print(f"Alerted on {len(top5)} unique buildings (from {len(new_apartments)} new units).")
+            print(
+                f"Alerted on {len(sent_uids)} unique buildings "
+                f"(from {len(new_apartments)} new units)."
+            )
         else:
             print("No new affordable apartments since last scan.")
-            if removed_uids:
-                send_telegram_removed([{"name": uid, "price_display": "?", "area": "", "layout": ""} for uid in removed_uids[:5]])
-                save_json_file(SEEN_FILE, seen_apartments)
 
-        # Daily digest (send once per day — check if last digest was >20 hours ago)
-        DIGEST_FILE = "last_digest.txt"
-        send_digest = True
-        if os.path.exists(DIGEST_FILE):
-            try:
-                import datetime
-                from datetime import timezone, timedelta
-                jst = timezone(timedelta(hours=9))
-                last = datetime.datetime.fromisoformat(open(DIGEST_FILE).read().strip())
-                if last.tzinfo is None:
-                    last = last.replace(tzinfo=jst)
-                if (datetime.datetime.now(jst) - last).total_seconds() < 20 * 3600:
-                    send_digest = False
-            except Exception:
-                pass
-
-        if send_digest:
-            send_daily_digest(apartments, len(new_apartments), len(removed_uids))
-            import datetime
-            from datetime import timezone, timedelta
-            jst = timezone(timedelta(hours=9))
-            with open(DIGEST_FILE, "w") as f:
-                f.write(datetime.datetime.now(jst).isoformat())
+        save_daily_alert_state(DAILY_ALERT_STATE_FILE, daily_alert_state)
 
         # Handle Telegram bot commands
         handle_telegram_commands(apartments)
