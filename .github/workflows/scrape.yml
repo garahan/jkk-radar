@@ -8,15 +8,19 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: jkk-radar-scrape
+  cancel-in-progress: false
+
 jobs:
   scrape:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
@@ -28,6 +32,9 @@ jobs:
       - name: Install dependencies
         run: |
           pip install selenium webdriver-manager selenium-stealth requests geopy
+
+      - name: Run notification tests
+        run: python -m unittest discover -s tests -v
 
       - name: Run Scraper
         env:
@@ -46,10 +53,10 @@ jobs:
 
       - name: Commit and Push if changes
         run: |
-          if [ -f seen_apartments.json ] || [ -f geocache.json ] || [ -f results.json ] || [ -f notifications.json ] || [ -f telegram_offset.txt ] || [ -f last_digest.txt ] || [ -f transit_cache.json ]; then
+          if [ -f seen_apartments.json ] || [ -f geocache.json ] || [ -f results.json ] || [ -f notifications.json ] || [ -f telegram_offset.txt ] || [ -f daily_alert_state.json ] || [ -f transit_cache.json ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add seen_apartments.json geocache.json results.json notifications.json telegram_offset.txt last_digest.txt transit_cache.json 2>/dev/null || true
+            git add seen_apartments.json geocache.json results.json notifications.json telegram_offset.txt daily_alert_state.json transit_cache.json 2>/dev/null || true
             if ! git diff --staged --quiet; then
               git commit -m "Update data files"
               git push

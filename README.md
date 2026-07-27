@@ -77,18 +77,18 @@ The default target is **Shinjuku station** (3-chome Shinjuku, Shinjuku City), bu
                        ▼
 ┌─────────────────────────────────────────────────────────┐
 │  6. FILTER & SORT                                        │
-│     - Keep only: distance ≤ 15 km AND rent ≤ ¥150,000   │
-│     - Sort by: distance (ascending), then price          │
+│     - Keep only apartments with rent ≤ ¥80,000           │
+│     - Rank by match score, distance, then price          │
 │     - Exclude previously seen apartments                 │
 └──────────────────────┬──────────────────────────────────┘
                        │
                        ▼
 ┌─────────────────────────────────────────────────────────┐
 │  7. ALERT VIA TELEGRAM                                   │
-│     - Send up to 10 apartment alerts                     │
-│     - Each alert includes: name, rent, distance, link    │
-│     - Send summary message with scan stats               │
-│     - Save seen apartments to avoid duplicate alerts     │
+│     - Send at most 3 automatic alerts per JST day        │
+│     - Select the highest-ranked unique buildings         │
+│     - Never send removed-listing or scan-summary alerts  │
+│     - Keep permanent history to prevent repeat alerts    │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -97,7 +97,8 @@ The default target is **Shinjuku station** (3-chome Shinjuku, Shinjuku City), bu
 - **Browser automation**: Uses Selenium with headless Chrome. The JKK site uses JavaScript popups and form submissions that require a real browser engine.
 - **Geocoding**: Uses OpenStreetMap's Nominatim API (free, no API key needed). Results are cached in `geocache.json` so each address is only looked up once.
 - **Distance calculation**: Haversine formula computes the straight-line distance in kilometers between two geographic coordinates.
-- **Duplicate prevention**: `seen_apartments.json` stores URLs of previously alerted apartments. Only new listings trigger alerts.
+- **Duplicate prevention**: `seen_apartments.json` is a permanent UID history. Removed listings remain in that history, so temporary disappearance and reappearance cannot trigger another alert.
+- **Daily limit**: `daily_alert_state.json` enforces a hard maximum of three automatic Telegram messages per JST calendar day.
 
 ---
 
@@ -245,14 +246,16 @@ jkk-radar/
 │   ├── geocode_address()        #   Resolve address → coordinates
 │   ├── haversine_km()           #   Calculate distance between two points
 │   ├── send_telegram_alert()    #   Send per-apartment Telegram messages
-│   ├── send_telegram_summary()  #   Send scan summary message
 │   └── main()                   #   Orchestrate: scrape → geocode → filter → alert
+├── scraper/notifications.py     # Daily quota and ranking logic
+├── tests/                       # Notification unit tests
 │
 ├── requirements.txt             # Python package dependencies
 ├── .env.example                 # Template for required environment variables
 ├── .gitignore                   # Git ignore rules
 │
 ├── seen_apartments.json         # [auto-generated] Seen apartment URL tracker
+├── daily_alert_state.json       # [auto-generated] Daily Telegram quota
 ├── geocache.json                # [auto-generated] Address geocoding cache
 │
 └── .github/
@@ -275,12 +278,7 @@ Each matching apartment produces a message like:
 🔗 View Details
 ```
 
-After all individual alerts, a summary is sent:
-
-```
-🔍 JKK Radar Scan Complete
-Scanned 47 listings • 3 apartments found
-```
+Automatic scan summaries and removed-listing messages are intentionally disabled.
 
 ---
 
